@@ -31,7 +31,7 @@ button:hover{border-color:var(--mg)}
 <div id="home"><img src="logo.png" alt="Boogie Maniacs"><h1>Mixeur</h1><button class="pri" id="go" hidden>Commencer</button>
 <div id="login" class="bar" style="flex-direction:column" hidden><input id="le" type="email" placeholder="E-mail" autocomplete="username"><input id="lp" type="password" placeholder="Mot de passe" autocomplete="current-password"><button id="lb" class="pri">Se connecter</button></div><p id="lm"></p></div>
 <div id="app" hidden>
-<header><img src="logo.png" alt=""><button data-tab="ed" class="on">Éditeur</button><button data-tab="lib">Musiques</button><button data-tab="fx">Bruitages</button><button data-tab="mix">Mes mix</button><button id="out">Déconnexion</button></header>
+<header><img src="logo.png" alt=""><small id="sync" role="status" style="color:#fff"></small><button data-tab="ed" class="on">Éditeur</button><button data-tab="lib">Musiques</button><button data-tab="fx">Bruitages</button><button data-tab="mix">Mes mix</button><button id="out">Déconnexion</button></header>
 <main><p id="msg" role="status"></p>
 <section id="ed">
 <div class="bar"><input id="name" aria-label="Nom du mix"><button id="play" class="pri">▶ Lecture</button><button id="stop">■ Stop</button><button id="undo">↶ Annuler</button><button id="split">✂ Couper en deux</button><span id="time">0:00</span>
@@ -404,7 +404,7 @@ $('#wav').onclick=()=>exporter('wav');$('#mp3').onclick=()=>exporter('mp3');
 $('#go').onclick=async()=>{
   $('#home').hidden=true;$('#app').hidden=false;audio();
   try{
-    db=await new Promise((ok,ko)=>{const r=indexedDB.open('bm-mixeur',2);r.onupgradeneeded=()=>{for(const n of ['t','m'])if(!r.result.objectStoreNames.contains(n))r.result.createObjectStore(n,{keyPath:'id'})};r.onsuccess=()=>ok(r.result);r.onerror=()=>ko(r.error);r.onblocked=()=>msg('Ferme les autres onglets du mixeur puis recharge.')});
+    db=await new Promise((ok,ko)=>{const r=indexedDB.open('bm-mixeur',3);r.onupgradeneeded=()=>{for(const n of ['t','m','b'])if(!r.result.objectStoreNames.contains(n))r.result.createObjectStore(n,{keyPath:'id'})};r.onsuccess=()=>ok(r.result);r.onerror=()=>ko(r.error);r.onblocked=()=>msg('Ferme les autres onglets du mixeur puis recharge.')});
     songs=await req('t','readonly',s=>s.getAll());mixes=await req('m','readonly',s=>s.getAll());
     for(const s of songs)if(!s.t){s.cat=s.cat||'fast';await analyseSong(s)}
     mix=[...mixes].sort((a,b)=>b.date-a.date)[0]||newMix();tab(songs.length?'ed':'lib');
@@ -456,17 +456,129 @@ $('#drive').onclick=async()=>{
   }catch(e){msg('Impossible de lire le dossier. Vérifie la clé, le partage « avec le lien » et le réseau.')}
   $('#drive').disabled=false;library();
 };
+/* Synchronisation entre appareils (Firestore). « b » garde ce qui a été synchronisé en dernier. */
+let cloud=null,syncing=false;
+const PART=900000;
+const say=t=>{const e=$('#sync');if(e)e.textContent=t};
+const meta=o=>{const {blob,...m}=o;return JSON.stringify(m)};
+async function startSync(app){
+  if(cloud)return;
+  const F=await import('https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js');
+  if(cloud)return;
+  const fs=F.getFirestore(app);
+  cloud={F,fs,t:null,m:null,stop:[]};
+  for(const n of ['t','m'])cloud.stop.push(F.onSnapshot(F.collection(fs,'mixeur','bm',n),{includeMetadataChanges:true},q=>{
+    if(q.metadata.fromCache)return;
+    cloud[n]=new Map(q.docs.map(d=>[d.id,d.data()]));sync();
+  },syncError));
+  cloud.timer=setInterval(sync,4000);
+}
+function stopSync(){if(!cloud)return;clearInterval(cloud.timer);cloud.stop.forEach(f=>f());cloud=null;say('')}
+function syncError(e){say(e.code==='permission-denied'?'☁️ Accès refusé : règles Firebase à publier':e.code==='resource-exhausted'?'☁️ Limite gratuite Firebase atteinte':'☁️ En attente : '+(e.message||'réseau'))}
+const ref=(...p)=>cloud.F.doc(cloud.fs,'mixeur','bm',...p);
+
+async function upload(s,name){
+  if(s.drive||String(s.id).startsWith('fx-'))return 0;
+  const data=new Uint8Array(await s.blob.arrayBuffer()),n=Math.ceil(data.length/PART);
+  for(let i=0;i<n;i++){say(`☁️ Envoi de ${name} (${i+1}/${n})`);await cloud.F.setDoc(ref('t',String(s.id),'parts',String(i)),{d:cloud.F.Bytes.fromUint8Array(data.slice(i*PART,(i+1)*PART))})}
+  return n;
+}
+async function download(s,r){
+  say('☁️ Réception de '+s.name);
+  const id=String(s.id);
+  if(id.startsWith('fx-')){const name=id.slice(3),q=pcm(synth(name,fxInfo(name)[1]));return new Blob([wavBytes(q,q)],{type:'audio/wav'})}
+  if(s.drive){
+    const key=$('#dk').value.trim();if(!key)throw new Error('clé Drive manquante');
+    const d=await fetch('https://www.googleapis.com/drive/v3/files/'+s.drive+'?alt=media&key='+key);
+    if(!d.ok)throw new Error('Drive '+d.status);return d.blob();
+  }
+  const parts=[];
+  for(let i=0;i<r.n;i++){const p=await cloud.F.getDoc(ref('t',id,'parts',String(i)));parts.push(p.data().d.toUint8Array())}
+  return new Blob(parts,{type:r.type||'audio/mpeg'});
+}
+
+/* Compare l'appareil, le nuage et la dernière synchronisation pour un magasin ('t' morceaux, 'm' mix). */
+async function syncStore(store,base){
+  const list=()=>store==='t'?songs:mixes,remote=cloud[store];
+  const ids=new Set([...list().map(x=>String(x.id)),...remote.keys(),...[...base.keys()].filter(k=>k[0]===store).map(k=>k.slice(1))]);
+  let changedHere=false,failed=0;
+  for(const id of ids){
+    try{
+      const key=store+id,local=list().find(x=>String(x.id)===id),was=base.get(key),r=remote.get(id);
+      const here=local&&meta(local),there=r&&!r.del?r.j:undefined;
+      const mark=async j=>{if(j===undefined){base.delete(key);await req('b','readwrite',x=>x.delete(key))}else{base.set(key,j);await req('b','readwrite',x=>x.put({id:key,j}))}};
+      if(here===there){if(here!==was)await mark(here);continue}
+      const mine=here!==was,theirs=r&&there!==was;
+      if(mine&&(!theirs||here!==undefined&&there===undefined)){ /* envoyer */
+        if(here===undefined){
+          await cloud.F.setDoc(ref(store,id),{del:true});
+          for(let i=0;i<(r?.n||0);i++)await cloud.F.deleteDoc(ref('t',id,'parts',String(i)));
+        }else{
+          const doc={j:here};
+          if(store==='t'){doc.type=local.blob.type;doc.n=there===undefined?await upload(local,local.name):r.n}
+          await cloud.F.setDoc(ref(store,id),doc);
+        }
+        await mark(here);
+      }else if(theirs){ /* recevoir */
+        if(there===undefined){
+          if(store==='t')songs=songs.filter(x=>x!==local);else{mixes=mixes.filter(x=>x!==local);if(mix===local){mix=newMix();sel=null}}
+          if(local)await req(store,'readwrite',x=>x.delete(local.id));
+        }else{
+          const o=JSON.parse(there);
+          if(store==='t')o.blob=local?local.blob:await download(o,r);
+          else if(o.clips.some(c=>!songs.some(s=>s.id===c.s0)))continue; /* un morceau n'est pas encore arrivé */
+          if(store==='m'&&mine&&local){ /* modifié des deux côtés : on garde les deux */
+            const copy={...local,id:uid(),name:local.name+' (copie)'};
+            await req('m','readwrite',x=>x.put(copy));mixes.push(copy);
+          }
+          await req(store,'readwrite',x=>x.put(o));
+          if(local)list()[list().indexOf(local)]=o;else list().push(o);
+          if(store==='m'&&mix===local){mix=o;sel=null;hm=null}
+        }
+        await mark(there);changedHere=true;
+      }
+    }catch(e){failed++;syncError(e)}
+  }
+  return {changedHere,failed};
+}
+/* La clé et le dossier Drive suivent le compte, pour retélécharger les morceaux ailleurs. */
+async function syncDrive(){
+  if(cloud.drive)return;
+  const key=localStorage.getItem('bm-mix-key'),dir=localStorage.getItem('bm-mix-dir'),d=ref('cfg','drive');
+  if(key)await cloud.F.setDoc(d,{key,dir:dir||''});
+  else{
+    const v=(await cloud.F.getDoc(d)).data();if(!v)return; /* réessaie au prochain passage */
+    localStorage.setItem('bm-mix-key',v.key);localStorage.setItem('bm-mix-dir',v.dir);$('#dk').value=v.key;$('#df').value=v.dir;
+  }
+  cloud.drive=true;
+}
+async function sync(){
+  if(syncing||!cloud||!cloud.t||!cloud.m||!mix)return; /* mix : la base locale est chargée */
+  syncing=true;
+  try{
+    await syncDrive();
+    const base=new Map((await req('b','readonly',s=>s.getAll())).map(x=>[x.id,x.j]));
+    const a=await syncStore('t',base),b=await syncStore('m',base);
+    if(a.changedHere||b.changedHere){
+      if(!mixes.includes(mix)&&!mix.clips.length&&mixes.length){mix=[...mixes].sort((x,y)=>y.date-x.date)[0];sel=null}
+      if(!$('#ed').hidden){stop();draw()}else if(!$('#lib').hidden)library();else if(!$('#fx').hidden)sounds();else mixList();
+    }
+    if(!a.failed&&!b.failed)say('☁️ Synchronisé');
+  }catch(e){syncError(e)}finally{syncing=false}
+}
+
 const CFG={apiKey:"AIzaSyBPwfBPWjScvEpc7KXE6tNi_sgpR1b4nQs",authDomain:"boogie-maniacs.firebaseapp.com",projectId:"boogie-maniacs",appId:"1:935987548648:web:7985366da37dbe19bd145d"};
 const gate=ok=>{$('#go').hidden=!ok;$('#login').hidden=ok;if(!ok){stop();$('#app').hidden=true;$('#home').hidden=false}};
 const known=localStorage.getItem('bm-mix-in')==='1';if(known)gate(true);
 (async()=>{
   try{
     const G='https://www.gstatic.com/firebasejs/10.14.1/',[A,B]=await Promise.all([import(G+'firebase-app.js'),import(G+'firebase-auth.js')]);
-    const auth=B.getAuth(A.initializeApp(CFG));
+    const app=A.initializeApp(CFG),auth=B.getAuth(app);
     B.onAuthStateChanged(auth,u=>{
       const ok=u?.email?.toLowerCase()==='leonardo.payot@bluewin.ch';
       ok?localStorage.setItem('bm-mix-in','1'):localStorage.removeItem('bm-mix-in');
       $('#lm').textContent=u&&!ok?'Accès réservé.':'';gate(ok);
+      if(ok)startSync(app).catch(syncError);else stopSync();
     });
     $('#lb').onclick=async()=>{try{await B.signInWithEmailAndPassword(auth,$('#le').value.trim(),$('#lp').value)}catch(e){$('#lm').textContent='Connexion impossible : vérifie l’e-mail, le mot de passe et le réseau.'}};
     $('#out').onclick=()=>{if(confirm('Te déconnecter (aussi de l’app de musique sur cet appareil) ?'))B.signOut(auth)};
