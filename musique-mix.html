@@ -106,7 +106,7 @@ function peaks(cv,buf,from,to,color){
   for(let x=0;x<w;x++){let m=0;for(let i=Math.floor(a+x*step),end=a+(x+1)*step;i<end&&i<d.length;i+=16)m=Math.max(m,Math.abs(d[i]));g.fillRect(x,h/2-m*h/2,1,Math.max(1,m*h))}
 }
 let drawing=0;
-const rate=c=>{const s=song(c);if(s.cat==='effet')return 1;if(c.T)return Math.max(.5,Math.min(1.6,c.T/s.t));const k=(mix.T||s.t)/s.t;return s.cat!=='autre'&&k>.75&&k<1.33?k:1};
+const rate=(c,m=mix)=>{const s=song(c);if(s.cat==='effet')return 1;if(c.T)return Math.max(.5,Math.min(1.6,c.T/s.t));const k=(m.T||s.t)/s.t;return s.cat!=='autre'&&k>.75&&k<1.33?k:1};
 let ST;const cache=new Map();
 function stretch(SoundTouch,SimpleFilter,L,R,k){
   const st=new SoundTouch();st.tempo=k;
@@ -116,8 +116,8 @@ function stretch(SoundTouch,SimpleFilter,L,R,k){
   return[a,b];
 }
 // renvoie [son, début] : découpe d’origine, ou version au nouveau tempo sans changer la hauteur
-async function part(c){
-  const b=await buffer(song(c)),k=rate(c);
+async function part(c,m=mix){
+  const b=await buffer(song(c)),k=rate(c,m);
   if(Math.abs(k-1)<.002)return[b,c.s];
   const key=[c.s0,c.s,c.e,k].join();
   if(!cache.has(key)){
@@ -129,9 +129,9 @@ async function part(c){
   }
   return[cache.get(key),0];
 }
-function layout(){
+function layout(m=mix){
   let end=0,prev=0;
-  return mix.clips.filter(song).map(c=>{const len=(c.e-c.s)/rate(c),x=Math.min(c.xf||0,prev,len),at=end-x;end=at+len;prev=len;return{c,at,len,x}});
+  return m.clips.filter(song).map(c=>{const len=(c.e-c.s)/rate(c,m),x=Math.min(c.xf||0,prev,len),at=end-x;end=at+len;prev=len;return{c,at,len,x}});
 }
 function ruler(total,z){
   const cv=$('#ruler');cv.width=Math.min(16000,Math.max(300,total*z));cv.style.width=cv.width+'px';cv.height=20;
@@ -230,11 +230,11 @@ $('#insp').onclick=e=>{
 };
 
 /* Le même rendu sert à l'écoute et à l'export */
-async function render(){
-  const pos=layout();if(!pos.length)return null;
+async function render(m=mix){
+  const pos=layout(m);if(!pos.length)return null;
   const last=pos.at(-1),off=new OfflineAudioContext(2,Math.ceil((last.at+last.len)*44100),44100);
   for(const [i,{c,at,len,x}] of pos.entries()){
-    const [b,from]=await part(c),n=off.createBufferSource(),g=off.createGain(),v=c.v/100;
+    const [b,from]=await part(c,m),n=off.createBufferSource(),g=off.createGain(),v=c.v/100;
     let fi=Math.max(.005,c.fi,x),fo=Math.max(.005,c.fo,pos[i+1]?.x||0);
     const k=Math.min(1,len/(fi+fo));fi*=k;fo*=k;
     g.gain.setValueAtTime(0,at);g.gain.linearRampToValueAtTime(v,at+fi);
@@ -246,7 +246,20 @@ async function render(){
   if(peak)for(const d of ch)for(let i=0;i<d.length;i++)d[i]*=.89/peak;
   return out;
 }
-function stop(){token++;if(src){src.onended=null;src.stop();src=null}}
+let playing=null;
+function stop(){token++;if(playing!==null){playing=null;label()}if(src){src.onended=null;src.stop();src=null}}
+/* Écoute d'un mix depuis la liste, sans l'ouvrir. */
+function label(time){document.querySelectorAll('#mixes [data-a=hear]').forEach(b=>b.textContent=playing!==null&&b.closest('.row').dataset.id==playing?'■ Stop'+(time?' '+time:''):'▶ Écouter')}
+async function hearMix(m){
+  const again=playing===m.id;stop();if(again)return;
+  playing=m.id;const my=token;audio();label('…');
+  try{
+    const b=await render(m);if(my!==token)return;
+    if(!b){stop();msg('Le mix est vide.');return}
+    const id=playing;listen(b);playing=id;const t0=ac.currentTime;src.onended=()=>{src=null;stop()};
+    (function tick(){if(my+1!==token||!src)return;label(mmss(ac.currentTime-t0)+' / '+mmss(b.duration));requestAnimationFrame(tick)})();
+  }catch(e){if(my===token){stop();msg('Lecture impossible : '+e.message)}}
+}
 async function play(){
   stop();const my=token;audio();msg('Préparation…');
   const b=await render();if(my!==token)return;
@@ -343,7 +356,7 @@ function library(){
   const l=songs.filter(s=>s.cat!=='effet'&&s.name.toLowerCase().includes(q)&&(!cat||s.cat===cat)).sort((a,b)=>a.name.localeCompare(b.name));
   $('#songs').innerHTML=l.map(s=>`<div class="row" data-id="${s.id}"><b>${esc(s.name)}<br><small>${s.cat==='autre'?'MP3':s.cat} · ${s.t} T · ${mmss(s.dur)}</small></b><button data-a="add" class="pri">+ Au mix</button><select data-cat aria-label="Catégorie">${['slow','fast','autre'].map(k=>`<option value="${k}" ${k===s.cat?'selected':''}>${k==='autre'?'MP3':k}</option>`).join('')}</select><button data-a="del">Supprimer</button></div>`).join('')||'<p>Aucun morceau.</p>';
 }
-const mixList=()=>$('#mixes').innerHTML=[...mixes].sort((a,b)=>b.date-a.date).map(m=>`<div class="row" data-id="${m.id}"><b>${esc(m.name)}<br><small>${m.clips.length} piste(s)</small></b><button data-a="open" class="pri">Ouvrir</button><button data-a="del">Supprimer</button></div>`).join('')||'<p>Aucun mix enregistré.</p>';
+const mixList=()=>{$('#mixes').innerHTML=[...mixes].sort((a,b)=>b.date-a.date).map(m=>`<div class="row" data-id="${m.id}"><b>${esc(m.name)}<br><small>${m.clips.length} piste(s)</small></b><button data-a="hear">▶ Écouter</button><button data-a="open" class="pri">Ouvrir</button><button data-a="del">Supprimer</button></div>`).join('')||'<p>Aucun mix enregistré.</p>';label()};
 function tab(t){stop();for(const id of ['ed','lib','fx','mix'])$('#'+id).hidden=id!==t;document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('on',b.dataset.tab===t));msg('');if(t==='ed')draw();if(t==='lib')library();if(t==='fx')sounds();if(t==='mix')mixList()}
 async function analyseSong(s){
   const b=await buffer(s),m=s.name.match(/(\d{2})\s*T(?![a-z])|\((\d{2})\)/i);
@@ -378,8 +391,11 @@ $('#songs').onchange=async e=>{
 $('#mixes').onclick=async e=>{
   const a=e.target.dataset.a;if(!a)return;
   const m=mixes.find(x=>x.id==e.target.closest('.row').dataset.id);
+  if(a==='hear')return hearMix(m);
   if(a==='open'){mix=m;sel=null;head=0;tab('ed');return}
-  if(!confirm('Supprimer ce mix ?'))return;
+  if(!confirm('Supprimer le mix « '+m.name+' » ?'))return;
+  if(!confirm('Dernière confirmation : supprimer définitivement « '+m.name+' », sur tous tes appareils ?'))return;
+  if(playing===m.id)stop();
   mixes=mixes.filter(x=>x!==m);await req('m','readwrite',x=>x.delete(m.id));
   if(mix===m)mix=newMix();mixList();
 };
