@@ -1,5 +1,6 @@
 <!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icon-180.png"><meta name="theme-color" content="#4c1d95">
 <title>Mixeur Boogie Maniacs</title>
 <style>
 :root{--bg:#17102b;--row:#241846;--mg:#e040c8;--tx:#f4eaff;--mu:#b6a3d8;color-scheme:dark}
@@ -27,14 +28,17 @@ button:hover{border-color:var(--mg)}
 #time{font:700 24px ui-monospace,monospace;color:var(--mg);min-width:70px}
 #ruler{display:block;height:20px}
 </style></head><body>
-<div id="home"><img src="logo.png" alt="Boogie Maniacs"><h1>Mixeur</h1><button class="pri" id="go">Commencer</button></div>
+<div id="home"><img src="logo.png" alt="Boogie Maniacs"><h1>Mixeur</h1><button class="pri" id="go" hidden>Commencer</button>
+<div id="login" class="bar" style="flex-direction:column" hidden><input id="le" type="email" placeholder="E-mail" autocomplete="username"><input id="lp" type="password" placeholder="Mot de passe" autocomplete="current-password"><button id="lb" class="pri">Se connecter</button></div><p id="lm"></p></div>
 <div id="app" hidden>
-<header><img src="logo.png" alt=""><button data-tab="ed" class="on">Éditeur</button><button data-tab="lib">Musiques</button><button data-tab="mix">Mes mix</button></header>
+<header><img src="logo.png" alt=""><button data-tab="ed" class="on">Éditeur</button><button data-tab="lib">Musiques</button><button data-tab="fx">Bruitages</button><button data-tab="mix">Mes mix</button><button id="out">Déconnexion</button></header>
 <main><p id="msg" role="status"></p>
 <section id="ed">
 <div class="bar"><input id="name" aria-label="Nom du mix"><button id="play" class="pri">▶ Lecture</button><button id="stop">■ Stop</button><button id="undo">↶ Annuler</button><button id="split">✂ Couper en deux</button><span id="time">0:00</span>
 <label>Zoom <input type="range" id="zoom" min="3" max="40" value="8"></label>
 <button id="wav">Exporter WAV</button><button id="mp3">Exporter MP3</button></div>
+<div class="bar"><label>Tempo du mix (T) <input type="number" id="mt" min="20" max="60" step="0.5" placeholder="original" style="width:100px"></label>
+</div>
 <div id="tl"><canvas id="ruler"></canvas><div id="track"></div></div>
 <div id="insp"></div>
 </section>
@@ -46,7 +50,9 @@ button:hover{border-color:var(--mg)}
 <input id="q" type="search" placeholder="Chercher un titre">
 <select id="cat"><option value="">Tout</option><option value="slow">Slow</option><option value="fast">Fast</option><option value="autre">Musique MP3</option></select>
 <label>Pré-coupe <select id="ch"><option value="1">1 chorus</option><option value="2" selected>2 chorus</option><option value="3">3 chorus</option><option value="0">morceau entier</option></select></label></div>
+<details class="bar"><summary>☁️ Mettre à jour depuis Drive</summary><input id="dk" type="password" placeholder="Clé API Google"><input id="df" placeholder="Lien du dossier mixeur"><button id="drive" class="pri">Importer</button></details>
 <div id="songs"></div></section>
+<section id="fx" hidden><div class="bar"><label class="pri" style="padding:8px;border-radius:6px">+ Mes bruitages et annonces<input type="file" data-cat="effet" accept="audio/*,.mp3,.wav" multiple hidden></label></div><div id="sounds"></div></section>
 <section id="mix" hidden><button id="new" class="pri">Nouveau mix</button><div id="mixes"></div></section>
 </main></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.1/lame.min.js"></script>
@@ -83,7 +89,7 @@ function analyse(data,rate,cat,known){
   return{t:Math.round(best.bpm/4*10)/10,off}
 }
 function precut(s){
-  const beat=15/s.t,n=s.cat==='autre'?0:+$('#ch').value,start=n?Math.min(s.off,s.dur):0;
+  const beat=15/s.t,n=s.cat==='autre'||s.cat==='effet'?0:+$('#ch').value,start=n?Math.min(s.off,s.dur):0;
   let end=s.dur;
   if(n){const want=start+n*48*beat;end=want<=s.dur?want:start+Math.floor((s.dur-start)/(4*beat))*4*beat;if(end<=start)end=s.dur}
   return{k:uid(),s0:s.id,s:start,e:end,v:100,fi:0,fo:0}
@@ -100,9 +106,32 @@ function peaks(cv,buf,from,to,color){
   for(let x=0;x<w;x++){let m=0;for(let i=Math.floor(a+x*step),end=a+(x+1)*step;i<end&&i<d.length;i+=16)m=Math.max(m,Math.abs(d[i]));g.fillRect(x,h/2-m*h/2,1,Math.max(1,m*h))}
 }
 let drawing=0;
+const rate=c=>{const s=song(c);if(s.cat==='effet')return 1;if(c.T)return Math.max(.5,Math.min(1.6,c.T/s.t));const k=(mix.T||s.t)/s.t;return s.cat!=='autre'&&k>.75&&k<1.33?k:1};
+let ST;const cache=new Map();
+function stretch(SoundTouch,SimpleFilter,L,R,k){
+  const st=new SoundTouch();st.tempo=k;
+  const f=new SimpleFilter({extract(t,n,pos){const m=Math.max(0,Math.min(n,L.length-pos));for(let i=0;i<m;i++){t[2*i]=L[pos+i];t[2*i+1]=R[pos+i]}return m}},st);
+  const n=Math.round(L.length/k),a=new Float32Array(n),b=new Float32Array(n),tmp=new Float32Array(8192);
+  for(let at=0,m;at<n&&(m=f.extract(tmp,4096));at+=m)for(let i=0;i<m&&at+i<n;i++){a[at+i]=tmp[2*i];b[at+i]=tmp[2*i+1]}
+  return[a,b];
+}
+// renvoie [son, début] : découpe d’origine, ou version au nouveau tempo sans changer la hauteur
+async function part(c){
+  const b=await buffer(song(c)),k=rate(c);
+  if(Math.abs(k-1)<.002)return[b,c.s];
+  const key=[c.s0,c.s,c.e,k].join();
+  if(!cache.has(key)){
+    ST=ST||await import('https://cdn.jsdelivr.net/npm/soundtouchjs@0.1.30/dist/soundtouch.js');
+    const sr=b.sampleRate,a=Math.floor(c.s*sr),z=Math.ceil((c.e+1)*sr),pad=d=>{const x=new Float32Array(z-a);x.set(d.subarray(a,Math.min(z,d.length)));return x};
+    const [l,r]=stretch(ST.SoundTouch,ST.SimpleFilter,pad(b.getChannelData(0)),pad(b.getChannelData(b.numberOfChannels>1?1:0)),k);
+    const o=new AudioBuffer({numberOfChannels:2,length:l.length,sampleRate:sr});o.copyToChannel(l,0);o.copyToChannel(r,1);
+    if(cache.size>12)cache.clear();cache.set(key,o);
+  }
+  return[cache.get(key),0];
+}
 function layout(){
   let end=0,prev=0;
-  return mix.clips.filter(song).map(c=>{const len=c.e-c.s,x=Math.min(c.xf||0,prev,len),at=end-x;end=at+len;prev=len;return{c,at,len,x}});
+  return mix.clips.filter(song).map(c=>{const len=(c.e-c.s)/rate(c),x=Math.min(c.xf||0,prev,len),at=end-x;end=at+len;prev=len;return{c,at,len,x}});
 }
 function ruler(total,z){
   const cv=$('#ruler');cv.width=Math.min(16000,Math.max(300,total*z));cv.style.width=cv.width+'px';cv.height=20;
@@ -114,20 +143,20 @@ function ruler(total,z){
 async function draw(){
   if(hm!==mix.id){hm=mix.id;hist=[];last=JSON.stringify(mix.clips)}
   const my=++drawing,z=+$('#zoom').value,tr=$('#track');
-  $('#name').value=mix.name;
+  $('#name').value=mix.name;$('#mt').value=mix.T||'';
   const list=[];
   for(const c of mix.clips){const s=song(c);if(s)list.push([c,s,await buffer(s)])}
   if(my!==drawing)return;
   const pos=layout();ruler(pos.length?pos.at(-1).at+pos.at(-1).len:0,z);
   tr.innerHTML=list.length?'':'<p style="padding:12px">Ouvre « Musiques » et ajoute un morceau au mix.</p>';
   for(const [c,s,b] of list){
-    const d=document.createElement('div'),w=Math.max(4,(c.e-c.s)*z),cv=document.createElement('canvas');
+    const d=document.createElement('div'),w=Math.max(4,(c.e-c.s)/rate(c)*z),cv=document.createElement('canvas');
     d.className='clip'+(c.k===sel?' sel':'');d.style.width=w+'px';const p=pos.find(p=>p.c===c);d.style.marginLeft=-p.x*z+'px';if(p.x)d.style.opacity=.85;
     cv.width=Math.min(4000,Math.ceil(w));cv.height=124;cv.style.width='100%';
     peaks(cv,b,c.s,c.e,'#c9a6ff');
     const g=cv.getContext('2d');g.fillStyle='#e040c8';
     for(let x=0,step=8*15/s.t*cv.width/(c.e-c.s);x<cv.width;x+=step)g.fillRect(x,100,2,24);
-    d.append(cv);d.insertAdjacentHTML('beforeend',`<span>${esc(s.name)} (${s.t} T)</span>`);
+    d.append(cv);d.insertAdjacentHTML('beforeend',`<span>${esc(s.name)} (${s.cat==='effet'?'effet':Math.round(s.t*rate(c)*10)/10+' T'})</span>`);
     d.onclick=e=>{stop();sel=c.k;head=p.at+(e.clientX-d.getBoundingClientRect().left)/z;draw()};
     tr.append(d);
   }
@@ -142,7 +171,7 @@ async function inspector(){
   const num=(k,l,v)=>`<label>${l} <input type="number" step="0.1" min="0" data-k="${k}" value="${Math.round(v*100)/100}"></label>`;
   box.innerHTML=`<b>${esc(s.name)}</b><p><small>Glisse la poignée verte (début) ou rouge (fin). Ou touche l’onde, écoute, puis choisis « Début ici » ou « Fin ici ». Les traits roses du mix marquent les « 8 ».</small></p><canvas id="wave" width="1100" height="110"></canvas>
 <div class="bar"><button data-a="hear" class="pri">▶ Écouter d’ici</button><button data-a="halt">■</button><button data-a="endtest">▶ Tester la fin</button><button data-a="s">Début ici</button><button data-a="e">Fin ici</button><b id="cur"></b></div>
-<div class="bar">${num('s','Début (s)',c.s)}${num('e','Fin (s)',c.e)}${num('fi','Fondu entrée (s)',c.fi)}${num('fo','Fondu sortie (s)',c.fo)}${num('xf','Chevauchement avec la piste d’avant (s)',c.xf||0)}${num('v','Volume %',c.v)}${num('t','Tempo (T)',s.t)}
+<div class="bar">${num('s','Début (s)',c.s)}${num('e','Fin (s)',c.e)}${num('fi','Fondu entrée (s)',c.fi)}${num('fo','Fondu sortie (s)',c.fo)}${num('xf','Chevauchement avec la piste d’avant (s)',c.xf||0)}${num('v','Volume %',c.v)}${num('t','Tempo détecté (T)',s.t)}${num('T','Tempo voulu (T, 0 = celui du mix)',c.T||0)}
 <label><input type="checkbox" id="snap" checked> Aimant sur les temps</label></div>
 <div class="bar"><button data-a="one">Début = le « 1 »</button><button data-a="left">← Avancer</button><button data-a="right">Reculer →</button><button data-a="copy">Dupliquer</button><button data-a="del">Retirer</button></div>`;
   const cv=$('#wave'),g=cv.getContext('2d'),x=t=>t/b.duration*cv.width;
@@ -205,12 +234,12 @@ async function render(){
   const pos=layout();if(!pos.length)return null;
   const last=pos.at(-1),off=new OfflineAudioContext(2,Math.ceil((last.at+last.len)*44100),44100);
   for(const [i,{c,at,len,x}] of pos.entries()){
-    const b=await buffer(song(c)),n=off.createBufferSource(),g=off.createGain(),v=c.v/100;
+    const [b,from]=await part(c),n=off.createBufferSource(),g=off.createGain(),v=c.v/100;
     let fi=Math.max(.005,c.fi,x),fo=Math.max(.005,c.fo,pos[i+1]?.x||0);
     const k=Math.min(1,len/(fi+fo));fi*=k;fo*=k;
     g.gain.setValueAtTime(0,at);g.gain.linearRampToValueAtTime(v,at+fi);
     g.gain.setValueAtTime(v,Math.max(at+fi,at+len-fo));g.gain.linearRampToValueAtTime(0,at+len);
-    n.buffer=b;n.connect(g).connect(off.destination);n.start(at,c.s,len);
+    n.buffer=b;n.connect(g).connect(off.destination);n.start(at,from,len);
   }
   const out=await off.startRendering(),ch=[out.getChannelData(0),out.getChannelData(1)];
   let peak=0;for(const d of ch)for(const x of d)peak=Math.max(peak,Math.abs(x));
@@ -229,17 +258,77 @@ async function play(){
   (function tick(){if(my!==token||!src)return;head=from+ac.currentTime-t0;move(head);requestAnimationFrame(tick)})();
 }
 function pcm(d){const o=new Int16Array(d.length);for(let i=0;i<d.length;i++)o[i]=Math.max(-1,Math.min(1,d[i]))*32767;return o}
+function wavBytes(L,R){
+  const size=L.length*4,v=new DataView(new ArrayBuffer(44+size)),str=(p,s)=>[...s].forEach((c,i)=>v.setUint8(p+i,c.charCodeAt(0)));
+  str(0,'RIFF');v.setUint32(4,36+size,true);str(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,2,true);v.setUint32(24,44100,true);v.setUint32(28,176400,true);v.setUint16(32,4,true);v.setUint16(34,16,true);str(36,'data');v.setUint32(40,size,true);
+  for(let i=0;i<L.length;i++){v.setInt16(44+i*4,L[i],true);v.setInt16(46+i*4,R[i],true)}
+  return v.buffer;
+}
+const FX={
+ Impacts:{boum:['Boum',1.5],kick:['Grosse caisse',.5],clap:['Clap',.4],cymbale:['Cymbale',2],coup:['Coup d’orchestre',1.2]},
+ Transitions:{glissando:['Glissando montant',1.5],glissdown:['Glissando descendant',1.5],montee:['Montée de tension',3],whoosh:['Souffle (whoosh)',1],roulement:['Roulement de tambour',2.5],scratch:['Scratch',.8]},
+ Annonces:{annonce:['Ding-dong aéroport',2],gong:['Gong',3],sonnette:['Sonnette',1.5],bip:['Bips 3-2-1',4]},
+ Ambiance:{train:['Sifflet de train',2],sirene:['Sirène',3],vinyle:['Craquement vinyle',4],silence:['Silence',10]}
+};
+function synth(name,dur){
+  const R=44100,d=new Float32Array(R*dur),S=Math.sin,P=2*Math.PI,E=(t,k)=>Math.exp(-t*k);
+  let ph=0,low=0;
+  for(let i=0;i<d.length;i++){
+    const t=i/R,x=t/dur,w=Math.random()*2-1;low+=(w-low)*.08;
+    const osc=f=>{ph+=P*f/R;return S(ph)},tone=(f,on,k)=>t<on?0:S(P*f*(t-on))*E(t-on,k)*Math.min(1,(t-on)*300);
+    const gl=down=>{const n=Math.floor(t/.05),u=t-n*.05,m=down?21-n:n,f=220*2**([0,2,4,5,7,9,11][((m%7)+7)%7]/12+Math.floor(m/7));return n<22?(S(P*f*u)+.3*S(2*P*f*u))*E(u,40)*Math.min(1,u*500)*.5:0};
+    d[i]=({
+      boum:()=>osc(40+90*E(t,8))*E(t,3.5)*.9,
+      kick:()=>osc(50+120*E(t,30))*E(t,9)*.9,
+      clap:()=>(w-low)*E(t<.03?t%.01:t-.03,t<.03?200:18)*.5,
+      cymbale:()=>(w-low)*E(t,2.2)*.45,
+      coup:()=>[131,262,330,392,523].reduce((s,f)=>s+S(P*f*t)+.4*S(2*P*f*t),0)*E(t,4)*.11,
+      glissando:()=>gl(false),
+      glissdown:()=>gl(true),
+      montee:()=>(osc(150+1200*x*x)*.3+w*.2)*x*x,
+      whoosh:()=>low*S(Math.PI*x)**2*2,
+      roulement:()=>(w-low*.5)*E((t*22)%1,3)*(.15+.45*x),
+      scratch:()=>(osc(200+700*Math.abs(S(P*3.7*t)))+w*.3)*Math.abs(S(P*3.7*t))*.45,
+      annonce:()=>(tone(659,0,3)+tone(523,.6,3))*.4,
+      gong:()=>(tone(110,0,1.2)+.6*tone(181,0,1.6)+.4*tone(267,0,2))*.4,
+      sonnette:()=>(tone(1760,0,4)+tone(1760,.25,4))*.35,
+      bip:()=>t%1<.15?S(P*(t<3?880:1320)*t)*.4:0,
+      train:()=>(S(P*440*t)+S(P*554*t)+S(P*659*t)+low)*.17*Math.min(1,t*8,(dur-t)*5),
+      sirene:()=>osc(700+300*S(P*.7*t))*.35*Math.min(1,t*10,(dur-t)*5),
+      vinyle:()=>(Math.random()<.0004?w*.7:0)+low*.04,
+      silence:()=>0
+    })[name]()*Math.min(1,(dur-t)*100);
+  }
+  return d;
+}
+const fxInfo=name=>Object.values(FX).find(g=>g[name])[name];
+function listen(buf){stop();audio();src=ac.createBufferSource();src.buffer=buf;src.connect(ac.destination);src.start();src.onended=()=>{src=null}}
+function sounds(){
+  const row=(id,label)=>`<div class="row" data-id="${id}"><b>${esc(label)}</b><button data-a="listen">▶ Écouter</button><button data-a="add" class="pri">+ Au mix</button>`;
+  const own=songs.filter(s=>s.cat==='effet'&&!String(s.id).startsWith('fx-'));
+  $('#sounds').innerHTML=Object.entries(FX).map(([g,l])=>`<h3>${g}</h3>`+Object.entries(l).map(([k,v])=>row(k,v[0])+'</div>').join('')).join('')
+    +'<h3>Les miens</h3>'+(own.map(s=>row(s.id,s.name)+'<button data-a="del">Supprimer</button></div>').join('')||'<p>Aucun pour l’instant.</p>');
+}
+async function addFx(name){
+  let s=songs.find(x=>x.id==='fx-'+name);
+  if(!s){
+    const [label,dur]=fxInfo(name),q=pcm(synth(name,dur));
+    s={id:'fx-'+name,name:label,cat:'effet',t:50,off:0,dur,blob:new Blob([wavBytes(q,q)],{type:'audio/wav'})};
+    songs.push(s);await put('t',s);
+  }
+  addClip(s,name);
+}
+function addClip(s,name){
+  const c=precut(s);if(name==='silence')c.e=2;
+  const i=mix.clips.findIndex(x=>x.k===sel);mix.clips.splice(i<0?mix.clips.length:i,0,c);sel=c.k;saveMix();msg('Ajouté au mix (avant la piste sélectionnée, sinon à la fin).');
+}
 async function exporter(type){
   if(busy)return;busy=true;msg('Création du fichier '+type.toUpperCase()+'…');
   try{
     const b=await render();if(!b){msg('Le mix est vide.');return}
     const L=pcm(b.getChannelData(0)),R=pcm(b.getChannelData(1)),parts=[];
     if(type==='wav'){
-      const size=L.length*4,v=new DataView(new ArrayBuffer(44+size));
-      const str=(p,s)=>[...s].forEach((c,i)=>v.setUint8(p+i,c.charCodeAt(0)));
-      str(0,'RIFF');v.setUint32(4,36+size,true);str(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,2,true);v.setUint32(24,44100,true);v.setUint32(28,176400,true);v.setUint16(32,4,true);v.setUint16(34,16,true);str(36,'data');v.setUint32(40,size,true);
-      for(let i=0;i<L.length;i++){v.setInt16(44+i*4,L[i],true);v.setInt16(46+i*4,R[i],true)}
-      parts.push(v.buffer);
+      parts.push(wavBytes(L,R));
     }else{
       const enc=new lamejs.Mp3Encoder(2,44100,320);
       for(let i=0;i<L.length;i+=1152){parts.push(new Uint8Array(enc.encodeBuffer(L.subarray(i,i+1152),R.subarray(i,i+1152))));if(i%576000===0)await new Promise(r=>setTimeout(r))}
@@ -251,11 +340,11 @@ async function exporter(type){
 }
 function library(){
   const q=$('#q').value.toLowerCase(),cat=$('#cat').value;
-  const l=songs.filter(s=>s.name.toLowerCase().includes(q)&&(!cat||s.cat===cat)).sort((a,b)=>a.name.localeCompare(b.name));
+  const l=songs.filter(s=>s.cat!=='effet'&&s.name.toLowerCase().includes(q)&&(!cat||s.cat===cat)).sort((a,b)=>a.name.localeCompare(b.name));
   $('#songs').innerHTML=l.map(s=>`<div class="row" data-id="${s.id}"><b>${esc(s.name)}<br><small>${s.cat==='autre'?'MP3':s.cat} · ${s.t} T · ${mmss(s.dur)}</small></b><button data-a="add" class="pri">+ Au mix</button><select data-cat aria-label="Catégorie">${['slow','fast','autre'].map(k=>`<option value="${k}" ${k===s.cat?'selected':''}>${k==='autre'?'MP3':k}</option>`).join('')}</select><button data-a="del">Supprimer</button></div>`).join('')||'<p>Aucun morceau.</p>';
 }
 const mixList=()=>$('#mixes').innerHTML=[...mixes].sort((a,b)=>b.date-a.date).map(m=>`<div class="row" data-id="${m.id}"><b>${esc(m.name)}<br><small>${m.clips.length} piste(s)</small></b><button data-a="open" class="pri">Ouvrir</button><button data-a="del">Supprimer</button></div>`).join('')||'<p>Aucun mix enregistré.</p>';
-function tab(t){stop();for(const id of ['ed','lib','mix'])$('#'+id).hidden=id!==t;document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('on',b.dataset.tab===t));msg('');if(t==='ed')draw();if(t==='lib')library();if(t==='mix')mixList()}
+function tab(t){stop();for(const id of ['ed','lib','fx','mix'])$('#'+id).hidden=id!==t;document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('on',b.dataset.tab===t));msg('');if(t==='ed')draw();if(t==='lib')library();if(t==='fx')sounds();if(t==='mix')mixList()}
 async function analyseSong(s){
   const b=await buffer(s),m=s.name.match(/(\d{2})\s*T(?![a-z])|\((\d{2})\)/i);
   Object.assign(s,{dur:b.duration},analyse(b.getChannelData(0),b.sampleRate,s.cat,m?+(m[1]||m[2]):0));
@@ -266,7 +355,7 @@ document.querySelectorAll('input[type=file]').forEach(f=>f.onchange=async()=>{
   for(const [i,file] of files.entries()){
     msg(`Analyse ${i+1}/${files.length} : ${file.name}`);
     const s={id:uid(),name:file.name.replace(/\.[^.]+$/,''),blob:file,cat:f.dataset.cat};
-    try{await analyseSong(s);songs.push(s);library()}catch(e){bad++}
+    try{await analyseSong(s);songs.push(s);s.cat==='effet'?sounds():library()}catch(e){bad++}
   }
   msg(bad?bad+' fichier(s) illisible(s).':'Morceaux ajoutés.');
 });
@@ -302,7 +391,7 @@ $('#play').onclick=play;
 $('#split').onclick=()=>{
   const p=layout().findLast(p=>head>p.at+.1&&head<p.at+p.len-.1);
   if(!p){msg('Touche d’abord une piste à l’endroit à couper.');return}
-  const cut=p.c.s+head-p.at,i=mix.clips.indexOf(p.c);
+  const cut=p.c.s+(head-p.at)*rate(p.c),i=mix.clips.indexOf(p.c);
   mix.clips.splice(i+1,0,{...p.c,k:uid(),s:cut,fi:0,xf:0});Object.assign(p.c,{e:cut,fo:0});changed();msg('');
 };
 $('#undo').onclick=()=>{if(!hist.length){msg('Rien à annuler.');return}stop();mix.clips=JSON.parse(hist.pop());last=JSON.stringify(mix.clips);put('m',mix);draw()};
@@ -321,4 +410,67 @@ $('#go').onclick=async()=>{
     mix=[...mixes].sort((a,b)=>b.date-a.date)[0]||newMix();tab(songs.length?'ed':'lib');
   }catch(e){msg('Impossible d’ouvrir le stockage : '+e.message)}
 };
+$('#mt').onchange=()=>{const v=+$('#mt').value;mix.T=v>=20&&v<=60?v:0;changed()};
+$('#sounds').onclick=async e=>{
+  const a=e.target.dataset.a;if(!a)return;
+  const id=e.target.closest('.row').dataset.id,own=songs.find(x=>x.id==id&&!String(x.id).startsWith('fx-'));
+  if(a==='add')return own?addClip(own):addFx(id);
+  if(a==='listen'){
+    audio();if(own)return listen(await buffer(own));
+    const d=synth(id,fxInfo(id)[1]),b=ac.createBuffer(1,d.length,44100);b.copyToChannel(d,0);return listen(b);
+  }
+  if(!confirm('Supprimer ce son ? Il disparaîtra aussi de tes mix.'))return;
+  songs=songs.filter(x=>x!==own);await req('t','readwrite',x=>x.delete(own.id));
+  for(const m of mixes){m.clips=m.clips.filter(c=>c.s0!==own.id);put('m',m)}
+  sounds();
+};
+$('#dk').value=localStorage.getItem('bm-mix-key')||localStorage.getItem('bm-dk')||'';
+$('#df').value=localStorage.getItem('bm-mix-dir')||'';
+$('#drive').onclick=async()=>{
+  const key=$('#dk').value.trim(),link=$('#df').value.trim(),m=link.match(/folders\/([\w-]+)|[?&]id=([\w-]+)/),root=m?m[1]||m[2]:link;
+  if(!key||!root)return msg('Remplis la clé et le lien du dossier.');
+  localStorage.setItem('bm-mix-key',key);localStorage.setItem('bm-mix-dir',link);
+  $('#drive').disabled=true;let ok=0,bad=0;
+  try{
+    const todo=[[root,'']];
+    while(todo.length){
+      const [id,path]=todo.pop();let pt='';
+      do{
+        msg('Lecture du dossier…');
+        const res=await fetch('https://www.googleapis.com/drive/v3/files?key='+key+'&q='+encodeURIComponent("'"+id+"' in parents and trashed=false")+'&fields=nextPageToken,files(id,name,mimeType)&pageSize=1000'+(pt?'&pageToken='+pt:''));
+        if(!res.ok)throw new Error('Drive '+res.status);
+        const j=await res.json();pt=j.nextPageToken||'';
+        for(const f of j.files){
+          if(f.mimeType==='application/vnd.google-apps.folder'){todo.push([f.id,path+'/'+f.name]);continue}
+          if(!/\.(mp3|wav|m4a)$/i.test(f.name)||songs.some(s=>s.drive===f.id))continue;
+          msg('Import : '+f.name);
+          try{
+            const d=await fetch('https://www.googleapis.com/drive/v3/files/'+f.id+'?alt=media&key='+key);if(!d.ok)throw 0;
+            const s={id:uid(),drive:f.id,name:f.name.replace(/\.[^.]+$/,''),blob:await d.blob(),cat:/slow/i.test(path)?'slow':/fast/i.test(path)?'fast':'autre'};
+            await analyseSong(s);songs.push(s);ok++;
+          }catch(e){bad++}
+        }
+      }while(pt);
+    }
+    msg(ok+' morceau(x) importé(s)'+(bad?', '+bad+' en échec.':'.'));
+  }catch(e){msg('Impossible de lire le dossier. Vérifie la clé, le partage « avec le lien » et le réseau.')}
+  $('#drive').disabled=false;library();
+};
+const CFG={apiKey:"AIzaSyBPwfBPWjScvEpc7KXE6tNi_sgpR1b4nQs",authDomain:"boogie-maniacs.firebaseapp.com",projectId:"boogie-maniacs",appId:"1:935987548648:web:7985366da37dbe19bd145d"};
+const gate=ok=>{$('#go').hidden=!ok;$('#login').hidden=ok;if(!ok){stop();$('#app').hidden=true;$('#home').hidden=false}};
+const known=localStorage.getItem('bm-mix-in')==='1';if(known)gate(true);
+(async()=>{
+  try{
+    const G='https://www.gstatic.com/firebasejs/10.14.1/',[A,B]=await Promise.all([import(G+'firebase-app.js'),import(G+'firebase-auth.js')]);
+    const auth=B.getAuth(A.initializeApp(CFG));
+    B.onAuthStateChanged(auth,u=>{
+      const ok=u?.email?.toLowerCase()==='leonardo.payot@bluewin.ch';
+      ok?localStorage.setItem('bm-mix-in','1'):localStorage.removeItem('bm-mix-in');
+      $('#lm').textContent=u&&!ok?'Accès réservé.':'';gate(ok);
+    });
+    $('#lb').onclick=async()=>{try{await B.signInWithEmailAndPassword(auth,$('#le').value.trim(),$('#lp').value)}catch(e){$('#lm').textContent='Connexion impossible : vérifie l’e-mail, le mot de passe et le réseau.'}};
+    $('#out').onclick=()=>{if(confirm('Te déconnecter (aussi de l’app de musique sur cet appareil) ?'))B.signOut(auth)};
+  }catch(e){if(!known)$('#lm').textContent='Il faut du réseau pour la première connexion.'}
+})();
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
 </script></body></html>
