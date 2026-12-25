@@ -1,0 +1,152 @@
+<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Mixeur Boogie Maniacs</title>
+<style>
+:root{--bg:#17102b;--row:#241846;--vi:#7c3aed;--mg:#e040c8;--tx:#f4eaff;--mu:#b6a3d8;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+button,input{font:inherit;color:inherit}
+button{background:var(--row);border:1px solid #4b3a7e;border-radius:6px;padding:9px 12px;cursor:pointer}
+.big{display:block;width:100%;background:var(--mg);color:#1a0b24;border:0;font-weight:700;padding:14px;margin-top:12px;text-align:center;border-radius:6px;cursor:pointer}
+#home{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;padding:24px}
+#home img{width:min(70vw,280px)}#home .big{max-width:340px}
+header{display:flex;align-items:center;gap:10px;padding:calc(10px + env(safe-area-inset-top,0px)) 14px 10px;background:linear-gradient(100deg,var(--vi),var(--mg));font-weight:700;font-size:19px}
+header img{height:38px}
+main{max-width:640px;margin:auto;padding:8px 12px 110px}
+[hidden]{display:none!important}
+.tr{background:var(--row);border-left:3px solid var(--vi);padding:12px;margin-top:12px}
+.tr b{display:block;overflow-wrap:anywhere}
+.g{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:8px 0;font-size:13px;color:var(--mu)}
+input[type=number]{width:100%;background:#0f0a20;border:1px solid #4b3a7e;border-radius:6px;padding:8px;color:var(--tx)}
+input[type=range]{width:100%}
+.a{display:flex;flex-wrap:wrap;gap:6px}
+#bar{position:fixed;bottom:0;left:0;right:0;background:#0f0a20;border-top:2px solid var(--vi);padding:10px 14px calc(10px + env(safe-area-inset-bottom,0px));display:flex;gap:10px;align-items:center}
+#pos{flex:1;font-variant-numeric:tabular-nums}
+</style></head><body>
+<div id="home"><img src="logo.png" alt="Boogie Maniacs"><h1>Mixeur</h1><button class="big" id="go">Commencer</button></div>
+<div id="app" hidden>
+<header><img src="logo.png" alt="">Mixeur</header>
+<main>
+<label class="big">➕ Ajouter des MP3<input type="file" id="f" accept="audio/*,.mp3" multiple hidden></label>
+<p id="msg" role="status"></p>
+<div id="list"></div>
+</main>
+<div id="bar"><button id="play">▶ Écouter le mix</button><button id="stop">■ Stop</button><span id="pos">0.0 s</span></div>
+</div>
+<script>
+const $=s=>document.querySelector(s);
+let ac,db,tracks=[],bufs=new Map(),nodes=[],token=0,timer,cur=null;
+const msg=t=>$('#msg').textContent=t;
+const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function audio(){
+  if(navigator.audioSession)navigator.audioSession.type='playback';
+  ac=ac||new (window.AudioContext||window.webkitAudioContext)();
+  ac.resume();return ac;
+}
+const dbp=new Promise((ok,ko)=>{
+  const r=indexedDB.open('bm-mixeur',1);
+  r.onupgradeneeded=()=>r.result.createObjectStore('t',{keyPath:'id'});
+  r.onsuccess=()=>ok(r.result);r.onerror=()=>ko(r.error);
+});
+function tx(mode,fn){
+  return new Promise((ok,ko)=>{
+    const t=db.transaction('t',mode),r=fn(t.objectStore('t'));
+    t.oncomplete=()=>ok(r.result);t.onerror=t.onabort=()=>ko(t.error);
+  });
+}
+const save=t=>tx('readwrite',s=>s.put(t)).catch(()=>msg('Sauvegarde impossible (stockage plein ?).'));
+async function buffer(t){
+  if(!bufs.has(t.id))bufs.set(t.id,await audio().decodeAudioData(await t.blob.arrayBuffer()));
+  return bufs.get(t.id);
+}
+function render(){
+  const num=(k,label,t)=>`<label>${label}<input type="number" min="0" step="0.1" data-k="${k}" value="${t[k]}"></label>`;
+  $('#list').innerHTML=tracks.length?tracks.map((t,i)=>`<section class="tr" data-i="${i}">
+<b>${i+1}. ${esc(t.name)}</b><small>Durée : ${t.dur.toFixed(1)} s</small>
+<div class="g">${num('s','Début (s)',t)}${num('e','Fin (s)',t)}${num('fi','Fondu d’entrée (s)',t)}${num('fo','Fondu de sortie (s)',t)}</div>
+<label>Volume <span>${t.v}</span> %<input type="range" min="0" max="100" data-k="v" value="${t.v}"></label>
+<div class="a"><button data-a="one">▶ Écouter la coupe</button><button data-a="full">▶ Morceau entier</button>
+<button data-a="s">Début ici</button><button data-a="e">Fin ici</button>
+<button data-a="up" aria-label="Monter">↑</button><button data-a="down" aria-label="Descendre">↓</button><button data-a="del">Retirer</button></div></section>`).join(''):'<p>Ajoute 2 ou 3 MP3 pour essayer.</p>';
+}
+function stop(){
+  token++;clearInterval(timer);cur=null;
+  nodes.forEach(n=>{try{n.stop()}catch(e){}});nodes=[];
+  $('#pos').textContent='0.0 s';
+}
+// list : morceaux à jouer à la suite ; full : morceau entier sans réglages
+async function play(list,full){
+  stop();const my=token;audio();
+  if(!list.length)return;
+  msg('Préparation…');
+  let ready;
+  try{ready=[];for(const t of list)ready.push([t,await buffer(t)])}
+  catch(e){msg('Impossible de lire un de ces fichiers.');return}
+  if(my!==token)return;
+  msg('');
+  const t0=ac.currentTime+0.1;let at=t0;
+  for(const [t,b] of ready){
+    const from=full?0:t.s,len=(full?b.duration:Math.min(t.e,b.duration))-from;
+    if(len<=0){msg('« '+t.name+' » : la fin doit être après le début.');continue}
+    const src=ac.createBufferSource(),g=ac.createGain(),v=full?1:t.v/100;
+    let fi=full?0:t.fi,fo=full?0:t.fo;
+    if(fi+fo>len){const k=len/(fi+fo);fi*=k;fo*=k}
+    g.gain.setValueAtTime(fi?0:v,at);
+    if(fi)g.gain.linearRampToValueAtTime(v,at+fi);
+    if(fo){g.gain.setValueAtTime(v,Math.max(at+fi,at+len-fo));g.gain.linearRampToValueAtTime(0,at+len)}
+    src.buffer=b;src.connect(g).connect(ac.destination);
+    src.start(at,from,len);nodes.push(src);at+=len;
+  }
+  if(list.length===1)cur=list[0];
+  timer=setInterval(()=>{
+    const p=Math.max(0,ac.currentTime-t0);
+    if(ac.currentTime>=at){stop();return}
+    // position dans le morceau (ou dans le mix)
+    $('#pos').textContent=(p+(cur&&!full?cur.s:0)).toFixed(1)+' s';
+  },100);
+}
+$('#go').onclick=async()=>{
+  $('#home').hidden=true;$('#app').hidden=false;audio();
+  try{db=await dbp;tracks=(await tx('readonly',s=>s.getAll())).sort((a,b)=>a.o-b.o);render()}
+  catch(e){msg('Le stockage du navigateur est indisponible (navigation privée ?).')}
+};
+$('#f').onchange=async e=>{
+  const files=[...e.target.files];e.target.value='';
+  for(const file of files){
+    msg('Ajout de '+file.name+'…');
+    const t={id:Date.now()+Math.random(),name:file.name,blob:file,s:0,v:100,fi:0,fo:0,o:tracks.length?tracks.at(-1).o+1:0};
+    try{const b=await buffer(t);t.dur=b.duration;t.e=Math.floor(b.duration*10)/10}
+    catch(err){msg('Fichier illisible : '+file.name);continue}
+    tracks.push(t);await save(t);msg('');render();
+  }
+};
+$('#list').onchange=e=>{
+  const k=e.target.dataset.k;if(!k)return;
+  stop();
+  const t=tracks[e.target.closest('.tr').dataset.i];
+  t[k]=Math.max(0,Math.min(+e.target.value||0,k==='v'?100:t.dur));
+  save(t);render();
+};
+$('#list').onclick=async e=>{
+  const a=e.target.dataset.a;if(!a)return;
+  const i=+e.target.closest('.tr').dataset.i,t=tracks[i];
+  if(a==='one')return play([t]);
+  if(a==='full')return play([t],true);
+  if(a==='s'||a==='e'){
+    if(cur!==t){msg('Lance d’abord l’écoute de ce morceau.');return}
+    t[a]=Math.min(t.dur,parseFloat($('#pos').textContent));save(t);render();return;
+  }
+  stop();
+  if(a==='del'){
+    if(!confirm('Retirer ce morceau du mixeur ?'))return;
+    tracks.splice(i,1);bufs.delete(t.id);await tx('readwrite',s=>s.delete(t.id));
+  }else{
+    const j=a==='up'?i-1:i+1;if(!tracks[j])return;
+    const u=tracks[j];[t.o,u.o]=[u.o,t.o];[tracks[i],tracks[j]]=[u,t];
+    await save(t);await save(u);
+  }
+  render();
+};
+$('#play').onclick=()=>play(tracks);
+$('#stop').onclick=stop;
+</script></body></html>
