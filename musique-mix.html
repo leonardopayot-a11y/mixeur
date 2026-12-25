@@ -22,23 +22,29 @@ main{max-width:1200px;margin:auto;padding:12px}
 #insp input[type=number]{width:82px}
 .row{display:flex;gap:8px;align-items:center;background:var(--row);border-left:3px solid var(--mg);padding:8px;margin:4px 0}.row b{flex:1;overflow-wrap:anywhere}
 small{color:var(--mu)}label{cursor:pointer}
+button:hover{border-color:var(--mg)}
+#ed>.bar{background:#0f0a20;border:1px solid #4b3a7e;border-radius:8px;padding:8px}
+#time{font:700 24px ui-monospace,monospace;color:var(--mg);min-width:70px}
+#ruler{display:block;height:20px}
 </style></head><body>
 <div id="home"><img src="logo.png" alt="Boogie Maniacs"><h1>Mixeur</h1><button class="pri" id="go">Commencer</button></div>
 <div id="app" hidden>
 <header><img src="logo.png" alt=""><button data-tab="ed" class="on">Éditeur</button><button data-tab="lib">Musiques</button><button data-tab="mix">Mes mix</button></header>
 <main><p id="msg" role="status"></p>
 <section id="ed">
-<div class="bar"><input id="name" aria-label="Nom du mix"><button id="play" class="pri">▶ Lecture</button><button id="stop">■ Stop</button><span id="time">0:00</span>
+<div class="bar"><input id="name" aria-label="Nom du mix"><button id="play" class="pri">▶ Lecture</button><button id="stop">■ Stop</button><button id="undo">↶ Annuler</button><button id="split">✂ Couper en deux</button><span id="time">0:00</span>
 <label>Zoom <input type="range" id="zoom" min="3" max="40" value="8"></label>
 <button id="wav">Exporter WAV</button><button id="mp3">Exporter MP3</button></div>
-<div id="tl"><div id="track"></div></div>
+<div id="tl"><canvas id="ruler"></canvas><div id="track"></div></div>
 <div id="insp"></div>
 </section>
 <section id="lib" hidden>
 <div class="bar"><label class="pri" style="padding:8px;border-radius:6px">+ MP3 Slow<input type="file" data-cat="slow" accept="audio/*,.mp3,.wav" multiple hidden></label>
 <label class="pri" style="padding:8px;border-radius:6px">+ MP3 Fast<input type="file" data-cat="fast" accept="audio/*,.mp3,.wav" multiple hidden></label>
+<label class="pri" style="padding:8px;border-radius:6px">+ Musique MP3<input type="file" data-cat="autre" accept="audio/*,.mp3,.wav" multiple hidden></label>
+<label class="pri" style="padding:8px;border-radius:6px">+ Dossier MP3<input type="file" data-cat="autre" webkitdirectory multiple hidden></label>
 <input id="q" type="search" placeholder="Chercher un titre">
-<select id="cat"><option value="">Slow et Fast</option><option value="slow">Slow</option><option value="fast">Fast</option></select>
+<select id="cat"><option value="">Tout</option><option value="slow">Slow</option><option value="fast">Fast</option><option value="autre">Musique MP3</option></select>
 <label>Pré-coupe <select id="ch"><option value="1">1 chorus</option><option value="2" selected>2 chorus</option><option value="3">3 chorus</option><option value="0">morceau entier</option></select></label></div>
 <div id="songs"></div></section>
 <section id="mix" hidden><button id="new" class="pri">Nouveau mix</button><div id="mixes"></div></section>
@@ -63,7 +69,7 @@ function analyse(data,rate,cat,known){
   const hop=512,fps=rate/hop,n=Math.floor(data.length/hop),on=new Float32Array(n),en=new Float32Array(n);
   let prev=0,max=0;
   for(let i=0;i<n;i++){let e=0;for(let j=i*hop;j<(i+1)*hop;j++)e+=data[j]*data[j];en[i]=Math.sqrt(e/hop);max=Math.max(max,en[i]);const l=Math.log(1e-4+en[i]);on[i]=i?Math.max(0,l-prev):0;prev=l}
-  const [lo,hi]=known?[known*4,known*4]:cat==='slow'?[100,140]:[160,220];
+  const [lo,hi]=known?[known*4,known*4]:cat==='slow'?[100,140]:cat==='fast'?[160,220]:[90,180];
   const at=x=>{const i=Math.floor(x);return i+1<n?on[i]+(on[i+1]-on[i])*(x-i):0};
   const lim=Math.min(n,fps*90);
   let best={v:-1,bpm:lo,ph:0};
@@ -77,12 +83,14 @@ function analyse(data,rate,cat,known){
   return{t:Math.round(best.bpm/4*10)/10,off}
 }
 function precut(s){
-  const beat=15/s.t,n=+$('#ch').value,start=n?Math.min(s.off,s.dur):0;
+  const beat=15/s.t,n=s.cat==='autre'?0:+$('#ch').value,start=n?Math.min(s.off,s.dur):0;
   let end=s.dur;
   if(n){const want=start+n*48*beat;end=want<=s.dur?want:start+Math.floor((s.dur-start)/(4*beat))*4*beat;if(end<=start)end=s.dur}
   return{k:uid(),s0:s.id,s:start,e:end,v:100,fi:0,fo:0}
 }
-const saveMix=()=>{mix.date=Date.now();if(!mixes.includes(mix))mixes.push(mix);put('m',mix)};
+let hist=[],last=null,hm=null;
+function remember(){const now=JSON.stringify(mix.clips);if(hm!==mix.id){hm=mix.id;hist=[];last=null}if(last&&now!==last)hist.push(last);last=now}
+const saveMix=()=>{remember();mix.date=Date.now();if(!mixes.includes(mix))mixes.push(mix);put('m',mix)};
 const newMix=()=>({id:uid(),name:'Mon mix '+(mixes.length+1),clips:[]});
 function changed(){stop();head=0;saveMix();draw()}
 
@@ -92,44 +100,78 @@ function peaks(cv,buf,from,to,color){
   for(let x=0;x<w;x++){let m=0;for(let i=Math.floor(a+x*step),end=a+(x+1)*step;i<end&&i<d.length;i+=16)m=Math.max(m,Math.abs(d[i]));g.fillRect(x,h/2-m*h/2,1,Math.max(1,m*h))}
 }
 let drawing=0;
+function layout(){
+  let end=0,prev=0;
+  return mix.clips.filter(song).map(c=>{const len=c.e-c.s,x=Math.min(c.xf||0,prev,len),at=end-x;end=at+len;prev=len;return{c,at,len,x}});
+}
+function ruler(total,z){
+  const cv=$('#ruler');cv.width=Math.min(16000,Math.max(300,total*z));cv.style.width=cv.width+'px';cv.height=20;
+  const g=cv.getContext('2d');g.fillStyle='#b6a3d8';g.font='11px sans-serif';
+  const step=z<6?30:z<15?10:5;
+  for(let t=0;t*z<cv.width;t+=step){g.fillRect(t*z,12,1,8);g.fillText(mmss(t),t*z+3,11)}
+  cv.onclick=e=>{stop();head=e.offsetX/z;move(head)};
+}
 async function draw(){
+  if(hm!==mix.id){hm=mix.id;hist=[];last=JSON.stringify(mix.clips)}
   const my=++drawing,z=+$('#zoom').value,tr=$('#track');
   $('#name').value=mix.name;
   const list=[];
   for(const c of mix.clips){const s=song(c);if(s)list.push([c,s,await buffer(s)])}
   if(my!==drawing)return;
+  const pos=layout();ruler(pos.length?pos.at(-1).at+pos.at(-1).len:0,z);
   tr.innerHTML=list.length?'':'<p style="padding:12px">Ouvre « Musiques » et ajoute un morceau au mix.</p>';
   for(const [c,s,b] of list){
     const d=document.createElement('div'),w=Math.max(4,(c.e-c.s)*z),cv=document.createElement('canvas');
-    d.className='clip'+(c.k===sel?' sel':'');d.style.width=w+'px';
+    d.className='clip'+(c.k===sel?' sel':'');d.style.width=w+'px';const p=pos.find(p=>p.c===c);d.style.marginLeft=-p.x*z+'px';if(p.x)d.style.opacity=.85;
     cv.width=Math.min(4000,Math.ceil(w));cv.height=124;cv.style.width='100%';
     peaks(cv,b,c.s,c.e,'#c9a6ff');
     const g=cv.getContext('2d');g.fillStyle='#e040c8';
     for(let x=0,step=8*15/s.t*cv.width/(c.e-c.s);x<cv.width;x+=step)g.fillRect(x,100,2,24);
     d.append(cv);d.insertAdjacentHTML('beforeend',`<span>${esc(s.name)} (${s.t} T)</span>`);
-    d.onclick=e=>{stop();sel=c.k;head=d.offsetLeft/z+(e.clientX-d.getBoundingClientRect().left)/z;draw()};
+    d.onclick=e=>{stop();sel=c.k;head=p.at+(e.clientX-d.getBoundingClientRect().left)/z;draw()};
     tr.append(d);
   }
   tr.insertAdjacentHTML('beforeend','<div id="head"></div>');move(head);inspector();
 }
 const move=t=>{const h=$('#head');if(h)h.style.left=t*$('#zoom').value+'px';$('#time').textContent=mmss(t)};
 
+let cursor=0,paint=()=>{};
 async function inspector(){
   const c=clip(),box=$('#insp');box.hidden=!c;if(!c)return;
   const s=song(c),b=await buffer(s);
   const num=(k,l,v)=>`<label>${l} <input type="number" step="0.1" min="0" data-k="${k}" value="${Math.round(v*100)/100}"></label>`;
-  box.innerHTML=`<b>${esc(s.name)}</b><p><small>Touche la forme d’onde pour déplacer le début ou la fin. Les traits roses du mix marquent les « 8 ».</small></p><canvas id="wave" width="1100" height="110"></canvas>
-<div class="bar">${num('s','Début (s)',c.s)}${num('e','Fin (s)',c.e)}${num('fi','Fondu entrée (s)',c.fi)}${num('fo','Fondu sortie (s)',c.fo)}${num('v','Volume %',c.v)}${num('t','Tempo (T)',s.t)}
+  box.innerHTML=`<b>${esc(s.name)}</b><p><small>Glisse la poignée verte (début) ou rouge (fin). Ou touche l’onde, écoute, puis choisis « Début ici » ou « Fin ici ». Les traits roses du mix marquent les « 8 ».</small></p><canvas id="wave" width="1100" height="110"></canvas>
+<div class="bar"><button data-a="hear" class="pri">▶ Écouter d’ici</button><button data-a="halt">■</button><button data-a="endtest">▶ Tester la fin</button><button data-a="s">Début ici</button><button data-a="e">Fin ici</button><b id="cur"></b></div>
+<div class="bar">${num('s','Début (s)',c.s)}${num('e','Fin (s)',c.e)}${num('fi','Fondu entrée (s)',c.fi)}${num('fo','Fondu sortie (s)',c.fo)}${num('xf','Chevauchement avec la piste d’avant (s)',c.xf||0)}${num('v','Volume %',c.v)}${num('t','Tempo (T)',s.t)}
 <label><input type="checkbox" id="snap" checked> Aimant sur les temps</label></div>
 <div class="bar"><button data-a="one">Début = le « 1 »</button><button data-a="left">← Avancer</button><button data-a="right">Reculer →</button><button data-a="copy">Dupliquer</button><button data-a="del">Retirer</button></div>`;
   const cv=$('#wave'),g=cv.getContext('2d'),x=t=>t/b.duration*cv.width;
-  g.fillStyle='#4a2a80';g.fillRect(x(c.s),0,x(c.e-c.s),110);peaks(cv,b,0,b.duration,'#c9a6ff');
-  cv.onpointerdown=e=>{
-    const r=cv.getBoundingClientRect();let t=(e.clientX-r.left)/r.width*b.duration;
-    const k=Math.abs(t-c.s)<Math.abs(t-c.e)?'s':'e';
-    if($('#snap').checked){const beat=15/s.t;t=s.off+Math.round((t-s.off)/beat)*beat}
-    set(c,k,t,s);changed();
+  const base=document.createElement('canvas');base.width=1100;base.height=110;peaks(base,b,0,b.duration,'#c9a6ff');
+  cursor=c.s;
+  paint=()=>{
+    g.clearRect(0,0,1100,110);g.fillStyle='#4a2a80';g.fillRect(x(c.s),0,x(c.e-c.s),110);g.drawImage(base,0,0);
+    for(const [t,col] of [[c.s,'#3ddc84'],[c.e,'#ff5470']]){g.fillStyle=col;g.fillRect(x(t)-2,0,4,110);g.fillRect(x(t)-9,0,18,18)}
+    g.fillStyle='#fff';g.fillRect(x(cursor),0,2,110);$('#cur').textContent='Repère : '+cursor.toFixed(2)+' s';
   };
+  paint();
+  let drag=null;
+  const time=e=>{const r=cv.getBoundingClientRect();return Math.max(0,Math.min(b.duration,(e.clientX-r.left)/r.width*b.duration))};
+  const snap=t=>{if(!$('#snap').checked)return t;const beat=15/s.t;return s.off+Math.round((t-s.off)/beat)*beat};
+  cv.onpointerdown=e=>{
+    stop();cv.setPointerCapture(e.pointerId);
+    const t=time(e),near=14*b.duration/cv.getBoundingClientRect().width;
+    const ds=Math.abs(t-c.s),de=Math.abs(t-c.e);
+    drag=Math.min(ds,de)<near?(ds<de?'s':'e'):null;
+    if(!drag){cursor=t;paint()}
+  };
+  cv.onpointermove=e=>{if(drag){set(c,drag,snap(time(e)),s);paint()}};
+  cv.onpointerup=()=>{if(drag){drag=null;changed()}};
+}
+async function hear(c,from,dur){
+  stop();const my=token,b=await buffer(song(c));if(my!==token)return;
+  audio();src=ac.createBufferSource();src.buffer=b;src.connect(ac.destination);
+  const t0=ac.currentTime;src.start(0,from,dur);src.onended=()=>{src=null};
+  (function tick(){if(my!==token||!src)return;cursor=Math.min(b.duration,from+ac.currentTime-t0);paint();requestAnimationFrame(tick)})();
 }
 function set(c,k,v,s){
   if(k==='s')c.s=Math.max(0,Math.min(v,c.e-.1));
@@ -146,6 +188,10 @@ $('#insp').onchange=e=>{
 $('#insp').onclick=e=>{
   const a=e.target.dataset.a;if(!a)return;
   const l=mix.clips,c=clip(),i=l.indexOf(c);
+  if(a==='hear')return hear(c,cursor);
+  if(a==='halt')return stop();
+  if(a==='endtest'){const from=Math.max(c.s,c.e-5);return hear(c,from,c.e-from)}
+  if(a==='s'||a==='e'){const s=song(c),beat=15/s.t,t=$('#snap').checked?s.off+Math.round((cursor-s.off)/beat)*beat:cursor;stop();set(c,a,t,s);changed();return}
   if(a==='one'){const s=song(c);s.off=c.s;put('t',s);msg('Repère du « 1 » enregistré.')}
   if(a==='left'&&i>0)[l[i-1],l[i]]=[c,l[i-1]];
   if(a==='right'&&i<l.length-1)[l[i+1],l[i]]=[c,l[i+1]];
@@ -156,17 +202,15 @@ $('#insp').onclick=e=>{
 
 /* Le même rendu sert à l'écoute et à l'export */
 async function render(){
-  const list=[];
-  for(const c of mix.clips){const s=song(c);if(s)list.push([c,await buffer(s)])}
-  const total=list.reduce((n,[c])=>n+c.e-c.s,0);if(!total)return null;
-  const off=new OfflineAudioContext(2,Math.ceil(total*44100),44100);
-  let at=0;
-  for(const [c,b] of list){
-    const len=c.e-c.s,n=off.createBufferSource(),g=off.createGain(),v=c.v/100;
-    const k=Math.min(1,len/((c.fi+c.fo)||1)),fi=Math.max(.005,c.fi*k),fo=Math.max(.005,c.fo*k);
+  const pos=layout();if(!pos.length)return null;
+  const last=pos.at(-1),off=new OfflineAudioContext(2,Math.ceil((last.at+last.len)*44100),44100);
+  for(const [i,{c,at,len,x}] of pos.entries()){
+    const b=await buffer(song(c)),n=off.createBufferSource(),g=off.createGain(),v=c.v/100;
+    let fi=Math.max(.005,c.fi,x),fo=Math.max(.005,c.fo,pos[i+1]?.x||0);
+    const k=Math.min(1,len/(fi+fo));fi*=k;fo*=k;
     g.gain.setValueAtTime(0,at);g.gain.linearRampToValueAtTime(v,at+fi);
     g.gain.setValueAtTime(v,Math.max(at+fi,at+len-fo));g.gain.linearRampToValueAtTime(0,at+len);
-    n.buffer=b;n.connect(g).connect(off.destination);n.start(at,c.s,len);at+=len;
+    n.buffer=b;n.connect(g).connect(off.destination);n.start(at,c.s,len);
   }
   const out=await off.startRendering(),ch=[out.getChannelData(0),out.getChannelData(1)];
   let peak=0;for(const d of ch)for(const x of d)peak=Math.max(peak,Math.abs(x));
@@ -208,7 +252,7 @@ async function exporter(type){
 function library(){
   const q=$('#q').value.toLowerCase(),cat=$('#cat').value;
   const l=songs.filter(s=>s.name.toLowerCase().includes(q)&&(!cat||s.cat===cat)).sort((a,b)=>a.name.localeCompare(b.name));
-  $('#songs').innerHTML=l.map(s=>`<div class="row" data-id="${s.id}"><b>${esc(s.name)}<br><small>${s.cat} · ${s.t} T · ${mmss(s.dur)}</small></b><button data-a="add" class="pri">+ Au mix</button><button data-a="cat">Slow/Fast</button><button data-a="del">Supprimer</button></div>`).join('')||'<p>Aucun morceau.</p>';
+  $('#songs').innerHTML=l.map(s=>`<div class="row" data-id="${s.id}"><b>${esc(s.name)}<br><small>${s.cat==='autre'?'MP3':s.cat} · ${s.t} T · ${mmss(s.dur)}</small></b><button data-a="add" class="pri">+ Au mix</button><select data-cat aria-label="Catégorie">${['slow','fast','autre'].map(k=>`<option value="${k}" ${k===s.cat?'selected':''}>${k==='autre'?'MP3':k}</option>`).join('')}</select><button data-a="del">Supprimer</button></div>`).join('')||'<p>Aucun morceau.</p>';
 }
 const mixList=()=>$('#mixes').innerHTML=[...mixes].sort((a,b)=>b.date-a.date).map(m=>`<div class="row" data-id="${m.id}"><b>${esc(m.name)}<br><small>${m.clips.length} piste(s)</small></b><button data-a="open" class="pri">Ouvrir</button><button data-a="del">Supprimer</button></div>`).join('')||'<p>Aucun mix enregistré.</p>';
 function tab(t){stop();for(const id of ['ed','lib','mix'])$('#'+id).hidden=id!==t;document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('on',b.dataset.tab===t));msg('');if(t==='ed')draw();if(t==='lib')library();if(t==='mix')mixList()}
@@ -218,7 +262,7 @@ async function analyseSong(s){
   bufs.delete(s.id);await put('t',s);
 }
 document.querySelectorAll('input[type=file]').forEach(f=>f.onchange=async()=>{
-  const files=[...f.files];f.value='';let bad=0;
+  const files=[...f.files].filter(x=>/\.(mp3|wav|m4a)$/i.test(x.name)||x.type.startsWith('audio/'));f.value='';let bad=0;
   for(const [i,file] of files.entries()){
     msg(`Analyse ${i+1}/${files.length} : ${file.name}`);
     const s={id:uid(),name:file.name.replace(/\.[^.]+$/,''),blob:file,cat:f.dataset.cat};
@@ -230,13 +274,17 @@ $('#songs').onclick=async e=>{
   const a=e.target.dataset.a;if(!a)return;
   const s=songs.find(x=>x.id==e.target.closest('.row').dataset.id);
   if(a==='add'){const c=precut(s);mix.clips.push(c);sel=c.k;saveMix();msg('Ajouté au mix, pré-coupé : vérifie dans l’éditeur.');return}
-  if(a==='cat'){s.cat=s.cat==='slow'?'fast':'slow';await analyseSong(s)}
   if(a==='del'){
     if(!confirm('Supprimer ce morceau ? Il disparaîtra aussi de tes mix.'))return;
     songs=songs.filter(x=>x!==s);await req('t','readwrite',x=>x.delete(s.id));
     for(const m of mixes){m.clips=m.clips.filter(c=>c.s0!==s.id);put('m',m)}
   }
   library();
+};
+$('#songs').onchange=async e=>{
+  if(!e.target.matches('[data-cat]'))return;
+  const s=songs.find(x=>x.id==e.target.closest('.row').dataset.id);
+  s.cat=e.target.value;await analyseSong(s);library();
 };
 $('#mixes').onclick=async e=>{
   const a=e.target.dataset.a;if(!a)return;
@@ -250,7 +298,19 @@ document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>tab(b.dataset.t
 $('#new').onclick=()=>{mix=newMix();sel=null;head=0;tab('ed')};
 $('#name').onchange=()=>{mix.name=$('#name').value;saveMix()};
 $('#zoom').oninput=draw;$('#q').oninput=library;$('#cat').onchange=library;
-$('#play').onclick=play;$('#stop').onclick=stop;
+$('#play').onclick=play;
+$('#split').onclick=()=>{
+  const p=layout().findLast(p=>head>p.at+.1&&head<p.at+p.len-.1);
+  if(!p){msg('Touche d’abord une piste à l’endroit à couper.');return}
+  const cut=p.c.s+head-p.at,i=mix.clips.indexOf(p.c);
+  mix.clips.splice(i+1,0,{...p.c,k:uid(),s:cut,fi:0,xf:0});Object.assign(p.c,{e:cut,fo:0});changed();msg('');
+};
+$('#undo').onclick=()=>{if(!hist.length){msg('Rien à annuler.');return}stop();mix.clips=JSON.parse(hist.pop());last=JSON.stringify(mix.clips);put('m',mix);draw()};
+document.onkeydown=e=>{
+  if($('#ed').hidden||$('#app').hidden||/INPUT|SELECT|BUTTON/.test(e.target.tagName))return;
+  if(e.code==='Space'){e.preventDefault();src?stop():play()}
+  if((e.ctrlKey||e.metaKey)&&e.key==='z'){e.preventDefault();$('#undo').click()}
+};$('#stop').onclick=stop;
 $('#wav').onclick=()=>exporter('wav');$('#mp3').onclick=()=>exporter('mp3');
 $('#go').onclick=async()=>{
   $('#home').hidden=true;$('#app').hidden=false;audio();
